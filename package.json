@@ -3,14 +3,14 @@
   "matbotRuntime": [
     "node"
   ],
-  "version": "0.4.0",
+  "version": "0.5.0",
   "engines": {
     "node": ">=24.0.0"
   },
   "files": [
     "src"
   ],
-  "description": "IMAP/SMTP email tools: list, read, delete, send and reply to mail on a generic mail server, with a name→address contact map and attachment handling (metadata, show-to-model, servable URL).",
+  "description": "IMAP/SMTP email tools: list, read, delete, send and reply to mail on a generic mail server, watch folders for new mail, with a name→address contact map and attachment handling (metadata, show-to-model, servable URL).",
   "keywords": [
     "matbot",
     "matbot-plugin",

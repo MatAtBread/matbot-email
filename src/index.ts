@@ -1,7 +1,7 @@
-import { PLUGIN_API_VERSION } from '@matatbread/matbot-plugin-api';
+import { PLUGIN_API_VERSION, currentPrincipal, invokeTool, runAs } from '@matatbread/matbot-plugin-api';
 import type {
   MatbotPluginSpec, MatbotMachine, Tool, ToolEvent, ToolContract, ToolResultOf, ToolContext, Store,
-  FileHandle, MimeType,
+  FileHandle, MimeType, PluginSettings, Principal, Session,
 } from '@matatbread/matbot-plugin-api';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
@@ -13,6 +13,7 @@ import {
   ATTACH_NS, safeSegment, attachmentPath, parseAttachmentPath, storedAttachments, sweepMessageAttachments,
 } from './attachments.js';
 import { isSeen, parseUids } from './flags.js';
+import { FolderWatcher, type WatchClient, type WatchState } from './watch.js';
 
 // ── Tool contracts ─────────────────────────────────────────────────────────────
 // The result + params pairing for each arm. `configure` and `set-password` are the only actions that
@@ -38,9 +39,15 @@ declare module '@matatbread/matbot-plugin-api' {
       | ToolContract<{ name: string; mimeType: string; bytes: number }, { action: 'attachment_show'; account?: string; folder?: string; id: string; part: string }>
       | ToolContract<PurgeReport, { action: 'purge_attachments'; account?: string }>
       | ToolContract<SendReport, { action: 'send'; account?: string; to: string | string[]; subject: string; body: string; replyTo?: string; attach?: string[] }>
-      | ToolContract<SendReport, { action: 'reply'; account?: string; folder?: string; id: string; body: string; attach?: string[] }>;
+      | ToolContract<SendReport, { action: 'reply'; account?: string; folder?: string; id: string; body: string; attach?: string[] }>
+      | ToolContract<{ watching: WatchReport }, { action: 'watch'; account?: string; folder?: string; tool: string }>
+      | ToolContract<{ removed: boolean }, { action: 'unwatch'; account?: string; folder?: string }>
+      | ToolContract<{ watches: WatchReport[] }, { action: 'watches' }>;
   }
 }
+
+/** What a watch's tool is called with for each message that arrives: references only, never content. */
+export interface EmailArrival { account: string; folder: string; id: string }
 
 // ── Store shapes (id + version satisfy Store<T>) ───────────────────────────────
 
@@ -122,7 +129,26 @@ type EmailAction =
   | { action: 'attachment_show'; account?: string; folder?: string; id: string; part: string }
   | { action: 'purge_attachments'; account?: string }
   | { action: 'send'; account?: string; to: string | string[]; subject: string; body: string; replyTo?: string; attach?: string[] }
-  | { action: 'reply'; account?: string; folder?: string; id: string; body: string; attach?: string[] };
+  | { action: 'reply'; account?: string; folder?: string; id: string; body: string; attach?: string[] }
+  | { action: 'watch'; account?: string; folder?: string; tool: string }
+  | { action: 'unwatch'; account?: string; folder?: string }
+  | { action: 'watches' };
+
+// A watch as persisted, in this plugin's settings under `watch:<account id>:<folder>`. It is the plugin's
+// own configuration, so settings rather than a store; the messages themselves are never kept, the
+// (account, folder, UID) a tool is handed being the reference.
+interface WatchSpec {
+  account:   string;     // the account id
+  folder:    string;
+  tool:      string;
+  // Where the tool's call is made, and as whom: the conversation and principal that set the watch. A
+  // connection held open outside any turn has no ambient principal of its own.
+  sessionId: string;
+  principal: Principal;
+  createdAt: string;
+}
+
+type WatchReport = { account: string; folder: string; tool: string; sessionId: string; createdAt: string } & WatchState;
 
 const ACCOUNTS_NS  = 'email_accounts';
 const CONTACTS_NS  = 'email_contacts';
@@ -351,7 +377,7 @@ async function sendAndFile(ctx: ToolContext, acct: Account, mail: MailComposer.O
   }
 }
 
-async function connectImap(ctx: ToolContext, acct: Account): Promise<ImapFlow> {
+async function connectImap(ctx: Pick<ToolContext, 'vault'>, acct: Account): Promise<ImapFlow> {
   const pass = await ctx.vault.resolve(accountVaultKey(acct));
   const client = new ImapFlow({
     host: acct.imapHost,
@@ -360,8 +386,71 @@ async function connectImap(ctx: ToolContext, acct: Account): Promise<ImapFlow> {
     auth: { user: acct.address, pass },
     logger: quietLogger,
   });
+  // ImapFlow is an EventEmitter, and an `error` emitted with no listener is thrown — out of a socket
+  // callback, where nothing can catch it. The failure itself still reaches the caller (a rejected
+  // command, or `close` on a watch's connection), so the listener only has to exist.
+  client.on('error', err => quietLogger.error(err));
   await client.connect();
   return client;
+}
+
+// ── Watches ────────────────────────────────────────────────────────────────────
+// A watch holds one connection per folder open, IDLE, and calls a tool for each message that arrives.
+// The tool is the first thing to see the arrival, and it is code: it is handed references (account,
+// folder, UID) and never the message, because whoever sends the email writes the subject, the sender
+// name and the body. Text from them reaching a model is the tool's decision to make, not this plugin's.
+
+// No IDLE refresh is configured: imapflow sends a NOOP on its 5-minute socket timeout while idling, which
+// ends and restarts IDLE well inside the 29 minutes RFC 2177 allows.
+const WATCH_PREFIX = 'watch:';
+
+let settings: PluginSettings | undefined;
+const watchers = new Map<string, FolderWatcher>();
+
+function watchKey(acctId: string, folder: string): string { return `${WATCH_PREFIX}${acctId}:${folder}`; }
+
+function watchReport(spec: WatchSpec): WatchReport {
+  const state = watchers.get(watchKey(spec.account, spec.folder))?.state ?? { state: 'stopped' as const };
+  return { account: spec.account, folder: spec.folder, tool: spec.tool, sessionId: spec.sessionId, createdAt: spec.createdAt, ...state };
+}
+
+async function storedWatches(): Promise<WatchSpec[]> {
+  const all = await settings!.entries();
+  return Object.entries(all).filter(([k]) => k.startsWith(WATCH_PREFIX)).map(([, v]) => v as WatchSpec);
+}
+
+function startWatch(m: MatbotMachine, spec: WatchSpec): void {
+  const key = watchKey(spec.account, spec.folder);
+  void watchers.get(key)?.stop();
+  const watcher = new FolderWatcher(spec.folder, {
+    connect: () => runAs(spec.principal, async (): Promise<WatchClient> => {
+      const acct = await accountsStore!.get(spec.account);
+      if (!acct) throw new Error(`account ${spec.account} is no longer configured`);
+      return connectImap({ vault: m.Vault }, acct);
+    }),
+    deliver: (uid, signal) => runAs(spec.principal, () => deliverArrival(m, spec, uid, signal)),
+    log: msg => console.warn(`[email] watch ${spec.folder} (${spec.account.slice(0, 8)}): ${msg}`),
+  });
+  watchers.set(key, watcher);
+  watcher.start();
+}
+
+async function stopWatch(key: string): Promise<void> {
+  const watcher = watchers.get(key);
+  watchers.delete(key);
+  await watcher?.stop();
+}
+
+async function deliverArrival(m: MatbotMachine, spec: WatchSpec, uid: number, signal: AbortSignal): Promise<void> {
+  // The session as it is now, read for the call: the tool may read or append to the conversation, and
+  // gate answers held for that session apply to it. A watch set from a door with no stored session (the
+  // HTTP tool route) has only its id, which is all a gate needs.
+  const session: Session = await m.sessions?.get(spec.sessionId)
+    ?? { id: spec.sessionId, version: '', status: 'active', messages: [], createdAt: spec.createdAt, updatedAt: spec.createdAt };
+  const arrival: EmailArrival = { account: spec.account, folder: spec.folder, id: String(uid) };
+  for await (const ev of invokeTool(m, spec.tool, arrival, { session, signal })) {
+    if (ev.type === 'error') console.warn(`[email] watch ${spec.folder}: "${spec.tool}" reported an error for UID ${uid}: ${ev.message}`);
+  }
 }
 
 async function resolveAccount(ctx: ToolContext, ref?: string): Promise<Account> {
@@ -488,7 +577,10 @@ const emailTool: Tool<ToolResultOf<'email_action'>> = {
     | { action: 'attachment_show';  account?: string; folder?: string; id: string; part: string }
     | { action: 'purge_attachments'; account?: string }
     | { action: 'send';             account?: string; to: string | string[]; subject: string; body: string; replyTo?: string; attach?: string[] }
-    | { action: 'reply';            account?: string; folder?: string; id: string; body: string; attach?: string[] };
+    | { action: 'reply';            account?: string; folder?: string; id: string; body: string; attach?: string[] }
+    | { action: 'watch';            account?: string; folder?: string; tool: string }
+    | { action: 'unwatch';          account?: string; folder?: string }
+    | { action: 'watches' };
 
   Configure an account once, then list/read/delete/send/reply. Credentials are stored in the vault the first
   time you \\\`configure\\\` (or via \\\`set-password\\\`) — never in conversation text. Contacts map a name to
@@ -534,12 +626,20 @@ const emailTool: Tool<ToolResultOf<'email_action'>> = {
   deleted elsewhere — webmail, a phone — leaves its saved attachments behind, because nothing tells this
   plugin it went. purge_attachments reconciles the saved files against the server and deletes the
   orphans; it never touches a file whose message is still there. Run it when asked to tidy up, or if the
-  user asks what the saved attachments are costing — not routinely, and not after a delete.`,
+  user asks what the saved attachments are costing — not routinely, and not after a delete.
+
+  Watches: 'watch' keeps a folder open and calls 'tool' for every message that arrives in it, with
+  { account, folder, id } — references only; the tool reads the message itself if it wants to (pass those
+  three straight to 'read'). The tool runs unattended, as this user, in this conversation, so anything it
+  does that needs permission must already have a standing answer. A folder has one watch: 'watch' on a
+  watched folder is refused with what it already does, so to change it, 'unwatch' and watch again (or point
+  it at a tool that does both jobs). 'watches' lists them, each with its connection state — 'retrying'
+  carries the error. Mail that arrived before the watch was set is not reported.`,
   inputSchema: {
     type: 'object',
     required: ['action'],
     properties: {
-      action:    { type: 'string', enum: ['configure', 'set-password', 'remove-account', 'accounts', 'contacts', 'add-contact', 'remove-contact', 'folders', 'list', 'read', 'mark', 'delete', 'list_attachments', 'attachment_url', 'attachment_show', 'purge_attachments', 'send', 'reply'] },
+      action:    { type: 'string', enum: ['configure', 'set-password', 'remove-account', 'accounts', 'contacts', 'add-contact', 'remove-contact', 'folders', 'list', 'read', 'mark', 'delete', 'list_attachments', 'attachment_url', 'attachment_show', 'purge_attachments', 'send', 'reply', 'watch', 'unwatch', 'watches'] },
       account:   { type: 'string' },
       address:   { type: 'string' },
       imapHost:  { type: 'string' },
@@ -564,6 +664,7 @@ const emailTool: Tool<ToolResultOf<'email_action'>> = {
       seen:      { type: 'boolean', description: 'mark: true marks read, false marks unread.' },
       saveSent:  { type: 'boolean', description: 'File a copy of each sent message in the account\'s Sent folder over IMAP. Defaults to true; set false for a server that files its own (Gmail).' },
       sentFolder:{ type: 'string', description: 'Mailbox path to file sent copies in. Defaults to the \\Sent folder the server reports; set this only when it reports none.' },
+      tool:      { type: 'string', description: 'watch: the tool to call for each new message, with { account, folder, id }.' },
     },
   },
   executor: {
@@ -638,6 +739,13 @@ const emailTool: Tool<ToolResultOf<'email_action'>> = {
           // Remove by tag/id/address so a stale reference can be cleared, not just a raw id.
           const acct = await resolveAccount(ctx, act.account);
           const removed = await accountsStore.delete(acct.id);
+          // Its watches go with it: left behind, each would retry a connection to an account that is gone.
+          for (const spec of await storedWatches()) {
+            if (spec.account !== acct.id) continue;
+            const key = watchKey(spec.account, spec.folder);
+            await settings!.delete(key);
+            await stopWatch(key);
+          }
           yield { type: 'result', value: { removed } };
           return;
         }
@@ -959,6 +1067,74 @@ const emailTool: Tool<ToolResultOf<'email_action'>> = {
           return;
         }
 
+        case 'watch': {
+          if (!machine || !settings) throw new Error('email plugin is not set up');
+          if (machine.isSubAgent()) {
+            yield { type: 'error', message: 'Watches run in the main matbot process, not in a background job.' };
+            return;
+          }
+          const acct = await resolveAccount(ctx, act.account);
+          const folder = folderOf(act);
+          const key = watchKey(acct.id, folder);
+          const existing = await settings.get<WatchSpec>(key);
+          if (existing) {
+            yield { type: 'error', message:
+              `${folder} on ${acct.address} is already watched: each new message calls "${existing.tool}" in session `
+              + `${existing.sessionId} (since ${existing.createdAt}). A folder has one watch — to change what it does, `
+              + `unwatch it and watch again, or have one tool do both jobs.` };
+            return;
+          }
+          if (machine.tools.resolve(act.tool) === null) {
+            yield { type: 'error', message: `No tool named "${act.tool}" is registered.` };
+            return;
+          }
+          // Checked now, while someone is here to fix it, with the validators the call will meet: a tool that
+          // cannot take an arrival would otherwise fail unseen on the first email.
+          const sample: EmailArrival = { account: acct.id, folder, id: '1' };
+          const errs = await machine.tools.validate?.(act.tool, sample);
+          if (errs && errs.length > 0) {
+            yield { type: 'error', message:
+              `"${act.tool}" cannot take what a watch passes it, { account, folder, id } (all strings): `
+              + errs.map(e => `${e.path}: ${e.message}`).join('; ') };
+            return;
+          }
+          // Opened once here so a mistyped folder is refused now, rather than retried for ever.
+          const probe = await connectImap(ctx, acct);
+          try {
+            await probe.mailboxOpen(folder, { readOnly: true });
+          } catch (e) {
+            yield { type: 'error', message: `Cannot open folder "${folder}": ${e instanceof Error ? e.message : String(e)}. Call 'folders' for the paths this server has.` };
+            return;
+          } finally {
+            await probe.logout();
+          }
+          const spec: WatchSpec = {
+            account: acct.id, folder, tool: act.tool,
+            sessionId: ctx.session.id, principal: currentPrincipal(), createdAt: now(),
+          };
+          await settings.set(key, spec);
+          startWatch(machine, spec);
+          yield { type: 'result', value: { watching: watchReport(spec) } };
+          return;
+        }
+
+        case 'unwatch': {
+          if (!settings) throw new Error('email plugin is not set up');
+          const acct = await resolveAccount(ctx, act.account);
+          const key = watchKey(acct.id, folderOf(act));
+          const removed = (await settings.get<WatchSpec>(key)) !== undefined;
+          await settings.delete(key);
+          await stopWatch(key);
+          yield { type: 'result', value: { removed } };
+          return;
+        }
+
+        case 'watches': {
+          if (!settings) throw new Error('email plugin is not set up');
+          yield { type: 'result', value: { watches: (await storedWatches()).map(watchReport) } };
+          return;
+        }
+
         default:
           yield { type: 'error', message: `Unknown email_action action.` };
       }
@@ -981,5 +1157,13 @@ export const plugin: MatbotPluginSpec = {
     accountsStore = services.createStore<Account>(ACCOUNTS_NS);
     contactsStore = services.createStore<Contact>(CONTACTS_NS);
     machine       = services;
+    settings      = services.settings();
+    // One process holds the connections: a background job loads this plugin too, and watching there as
+    // well would call each tool once per process.
+    if (services.isSubAgent()) return;
+    for (const spec of await storedWatches()) startWatch(services, spec);
+  },
+  async teardown(): Promise<void> {
+    await Promise.all([...watchers.keys()].map(stopWatch));
   },
 };

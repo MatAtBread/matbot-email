@@ -27,6 +27,9 @@ A single `email_action` tool with a discriminated union of actions:
 | `purge_attachments` | Reconcile materialised attachments against the server and delete the orphans |
 | `send` | Send a message, filing a copy in `Sent` (confirm with the user first) |
 | `reply` | Reply to an existing message, filing a copy in `Sent` (confirm with the user first) |
+| `watch` | Keep a folder open and call a `tool` for every message that arrives in it |
+| `unwatch` | Stop watching a folder and forget the watch |
+| `watches` | List the watches, each with its connection state |
 
 ### Sent copies
 
@@ -77,6 +80,57 @@ are not interchangeable: `show` yields `model-content` (image / audio / PDF), wh
 the model can see and which dies with the turn; `url` writes the bytes into the
 `email_attachments` namespace with `allowed: true` and hands back a link. Neither
 marks the message read — both fetch via `BODY.PEEK`.
+
+## Watching for new mail
+
+```
+email_action { action: 'watch', folder: 'INBOX', tool: 'handle_inbox_email' }
+```
+
+holds `INBOX` open on a connection of its own and calls `handle_inbox_email` once for each message that
+arrives, with
+
+```ts
+{ account: string; folder: string; id: string }   // exported as EmailArrival
+```
+
+Those three are exactly what `read` takes, so a handler written as a `tool_function` can do
+`tool.email_action({ action: 'read', ...arrival })` and then whatever it likes: append to a
+conversation, file the message, post to a web hook, ask a model.
+
+**Only references are passed, never content.** Anyone can send you an email, so the subject, the
+sender's display name and the body are all written by a stranger. A template that put them into a
+message for a model would let any sender inject a prompt. Instead, the first thing to see an arrival
+is code, which decides what of the message to read and how far to trust it.
+
+The rules:
+
+- **One watch per folder.** Folders usually call for different handling, so a watch is per account
+  and folder. `watch` on a folder that is already watched is refused, and the refusal says what the
+  existing watch does, so the model can combine the two into one tool or `unwatch` and watch again.
+- **Checked when it is set.** The tool must be registered and must accept `{ account, folder, id }`
+  under the validators its calls will meet (`tools.validate`), and the folder must open. A mistake is
+  refused while someone is there to fix it, rather than failing unseen on the first email.
+- **Unattended, as the user who set it, in that conversation.** The tool runs with the principal and
+  session that called `watch`, so it can append to that conversation and gate answers held for the
+  session apply. Nobody is there to answer a prompt, so anything the tool does that needs permission
+  must already have a standing answer.
+- **New mail only.** Mail already in the folder when the watch starts is not reported. After a dropped
+  connection the watch reconnects (backing off from 2s to 5 minutes) and reports what arrived while it
+  was down. If the server changed the folder's UIDVALIDITY in the meantime, the old UIDs no longer mean
+  anything, so the gap is logged and not reported.
+- **Each message is offered once.** A handler that fails is logged and not called again for that
+  message; matbot reports, it does not retry.
+- **Persisted in the plugin's settings** (`watch:<account id>:<folder>`), reopened when the plugin loads,
+  and closed when it unloads. `remove-account` removes that account's watches. A background job's
+  process never opens them (`isSubAgent()`), or every handler would run once per process.
+
+`watches` reports each watch's state: `connecting`, `watching` (with `since`), or `retrying` (with the
+`error` and `retryAt`). A watch that has quietly lost its connection would otherwise look exactly like
+a quiet inbox.
+
+imapflow does the waiting: with the folder selected it issues IMAP IDLE (or polls with NOOP on a
+server without it), and its 5-minute keepalive renews IDLE well inside the 29 minutes servers allow.
 
 ## Attachment lifetime
 
@@ -188,6 +242,7 @@ tsconfig.json       # types: ["node"]
 src/index.ts        # the email_action tool + plugin spec
 src/structure.ts    # BODYSTRUCTURE walk: which MIME leaves are attachments
 src/attachments.ts  # attachment addressing + file-store cleanup (no plugin-api values, so testable)
+src/watch.ts        # one watched folder: IDLE connection, reconnect, new-UID tracking (testable)
 src/mailparser.d.ts # local types for mailparser, which ships none
 ```
 
@@ -208,6 +263,11 @@ src/mailparser.d.ts # local types for mailparser, which ships none
 - `purge_attachments` is per **account**, and reconciles only folders it currently holds files
   for. An attachment saved from a folder that has since been renamed is indistinguishable from one
   whose folder was deleted, so it is treated as an orphan and reclaimed.
+- Watches are read back at load time as the **boot** principal. On an install whose settings are
+  partitioned per principal (a profiles backend), a watch set by another principal is not reopened
+  after a restart.
+- A watch holds one IMAP connection per folder; servers commonly limit an account to 10–20
+  concurrent connections, shared with every other client.
 - Per-principal gating (multi-user deployments) is not wired in — this is a
   single-user plugin. The destructive arms would need gating on `currentPrincipal()`
   before a multi-user rollout.
